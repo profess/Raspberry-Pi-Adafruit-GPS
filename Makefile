@@ -1,21 +1,25 @@
-CC = gcc
-CFLAGS = -lm
-EXEC = gps
+CC      ?= gcc
+CFLAGS  ?= -O2 -Wall -Wextra -std=c11 -D_DEFAULT_SOURCE
+LDLIBS  = -lm
 
-SRC = gps.c 
-OBJ = gps.o 
+all: gps
 
-$(OBJ): $(SRC)
-	$(CC) $(CFLAGS) -c $(SRC) -o $(OBJ)
+gps: gps.o nmea.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-$(EXEC): $(OBJ)
-	$(CC) $(OBJ) -o $(EXEC) $(CFLAGS)
+tests/test_nmea: tests/test_nmea.c nmea.c nmea.h
+	$(CC) $(CFLAGS) -o $@ tests/test_nmea.c nmea.c $(LDLIBS)
+
+%.o: %.c nmea.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+run: gps
+	./gps
+
+test: tests/test_nmea
+	./tests/test_nmea
 
 clean:
-	rm -f $(OBJ) $(EXEC)
+	rm -f *.o gps tests/test_nmea
 
-run: $(EXEC)
-	./$(EXEC)
-
-test: $(EXEC)
-	./$(EXEC)
+.PHONY: all run test clean

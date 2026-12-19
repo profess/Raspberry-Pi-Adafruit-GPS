@@ -1,133 +1,109 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <termios.h>
+/*
+ * Reads NMEA sentences from the Adafruit Ultimate GPS HAT over the Pi's UART and prints
+ * the position whenever the receiver has a fix.
+ *
+ *   usage: ./gps [serial-device]      (default: /dev/ttyAMA0, the GPIO UART on a Pi 5)
+ */
+#include "nmea.h"
+
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/select.h>
+#include <termios.h>
+#include <unistd.h>
 
-int readGPSData(int fd) {
-    char buffer[1024];
-    ssize_t bytesRead;
-    char *lineStart, *lineEnd;
+static volatile sig_atomic_t keep_running = 1;
 
-    //use select() to wait for data
-    fd_set readFDS;
-    struct timeval timeout;
-    
-    FD_ZERO(&readFDS);
-    FD_SET(fd, &readFDS);
-    
-    timeout.tv_sec = 1;  //set timeout to 1 second
-    timeout.tv_usec = 0;
-    
-    int result = select(fd + 1, &readFDS, NULL, NULL, &timeout);
-    if (result == -1) {
-        perror("select\n");
-        return -1;
-    } else if (result == 0) {
-        //something bad happened ): aka we had no data streaming for 1 second
-        return 0;
-    }
-    
-    //we need to read the data from where the GPS is
-    bytesRead = read(fd, buffer, sizeof(buffer) - 1);
-    if (bytesRead < 0) {
-        perror("Read error\n");
-        return -1;
-    }
-    
-    buffer[bytesRead] = '\0'; //turn buffer into string
-
-    //only use sentence if its GPGGA or GNRMC
-
-    lineStart = strstr(buffer, "$GNRMC"); //get start of string
-    char* longitudeStart;
-    char* latitudeStart;
-    if(lineStart &&  (longitudeStart = strstr(lineStart, ",N,")) && (latitudeStart = strstr(lineStart, ",A,"))) {
-        if(longitudeStart != NULL) {
-            //jump over ,N, that we found
-            longitudeStart += 3;
-
-            //go through until next comma or EOF
-            int idx = 0;
-            while (longitudeStart[idx] != ',' && longitudeStart[idx] != '\0') {
-                idx++;
-            }
-                
-            //cut off string
-            longitudeStart[idx] = '\0';
- 
-            //split the string into degrees and minutes
-            int degrees = 0;
-            double minutes = 0.0;
-
-            //converts the first three digits before the decimal as degrees
-            sscanf(longitudeStart, "%3d%lf", &degrees, &minutes);
-
-            //convert to decimal degrees (DDD + MMM/60)
-            double decimalDegrees = degrees + (minutes / 60.0);
-            decimalDegrees *= -1;
-                
-            printf("Longitude: %.20lf\n", decimalDegrees);
-        }
-
-
-        if(latitudeStart != NULL) {
-            latitudeStart += 3;  //skip past it to find start of coordinates
-                    
-            //find end of coordiantes (or EOF)
-            int idx = 0;
-            while (latitudeStart[idx] != ',' && latitudeStart[idx] != '\0') {
-                idx++;
-            }
-                    
-            //cut off coordinates at end
-            latitudeStart[idx] = '\0';
-
-            //split the string into degrees and minutes
-            int degrees = 0;
-            double minutes = 0.0;
-
-            //convert the first part before the decimal as degrees
-            sscanf(latitudeStart, "%2d%lf", &degrees, &minutes);
-
-            //convert to decimal degrees (DD + MM/60)
-            double decimalDegrees = degrees + (minutes / 60.0);
-            printf("Latitude: %.20lf\n\n", decimalDegrees);
-        }
-
-    } else {
-        printf("Not enough data, searching...\n");
-    }
-    
-
-    return 0;
+static void handle_signal(int sig) {
+    (void)sig;
+    keep_running = 0;
 }
 
-int main() {
+/* The Ultimate GPS talks 9600 baud, 8 data bits, no parity, 1 stop bit. */
+static int configure_serial(int fd) {
+    struct termios tty;
+    if (tcgetattr(fd, &tty) != 0) return -1;
+    cfmakeraw(&tty);
+    cfsetispeed(&tty, B9600);
+    cfsetospeed(&tty, B9600);
+    tty.c_cflag |= CLOCAL | CREAD;
+    tty.c_cflag &= ~CSTOPB;
+    tty.c_cc[VMIN] = 0;
+    tty.c_cc[VTIME] = 0;
+    return tcsetattr(fd, TCSANOW, &tty);
+}
 
-    //open GPS port on raspi 5
-    int gpsFD = open("/dev/ttyAMA0", O_RDWR | O_NOCTTY);
-    if (gpsFD == -1) {
-        perror("Unable to open serial port\n");
-        return -1;
-    } else {
-        printf("Searching...\n");
+int main(int argc, char **argv) {
+    const char *device = argc > 1 ? argv[1] : "/dev/ttyAMA0";
+
+    int fd = open(device, O_RDWR | O_NOCTTY);
+    if (fd == -1) {
+        fprintf(stderr, "Unable to open %s: %s\n", device, strerror(errno));
+        return 1;
+    }
+    if (configure_serial(fd) != 0) {
+        fprintf(stderr, "Unable to configure %s: %s\n", device, strerror(errno));
+        close(fd);
+        return 1;
     }
 
-    //infinite loop
-    while (1) {
-        //repeatedly read gps data
-        if (readGPSData(gpsFD) == -1) {
-            printf("Error or no fix\n");
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+    printf("Reading from %s, waiting for a fix (Ctrl-C to stop)...\n", device);
+
+    nmea_line_buffer buf;
+    nmea_buffer_init(&buf);
+    char chunk[256], line[256];
+    int seconds_without_data = 0;
+
+    while (keep_running) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(fd, &fds);
+        struct timeval timeout = {1, 0};
+        int ready = select(fd + 1, &fds, NULL, NULL, &timeout);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            perror("select");
             break;
         }
-        sleep(1); //buffer for 1 second
+        if (ready == 0) {
+            if (++seconds_without_data % 5 == 0) {
+                printf("No data from %s for %d s - is the serial port enabled?\n",
+                       device, seconds_without_data);
+            }
+            continue;
+        }
+        seconds_without_data = 0;
+
+        ssize_t n = read(fd, chunk, sizeof chunk);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            perror("read");
+            break;
+        }
+        nmea_buffer_append(&buf, chunk, (size_t)n);
+
+        while (nmea_buffer_next_line(&buf, line, sizeof line)) {
+            gps_fix fix;
+            switch (nmea_parse_rmc(line, &fix)) {
+                case NMEA_OK:
+                    printf("Latitude: %.6f  Longitude: %.6f  Speed: %.1f kn  (UTC %.6s)\n",
+                           fix.latitude, fix.longitude, fix.speed_knots, fix.utc_time);
+                    fflush(stdout);
+                    break;
+                case NMEA_NO_FIX:
+                    printf("No fix yet, searching for satellites...\n");
+                    break;
+                default:
+                    break;  /* other sentence types, or corrupted data */
+            }
+        }
     }
 
-    //close our files
-    close(gpsFD);
-    
+    close(fd);
     return 0;
 }

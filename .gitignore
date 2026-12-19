@@ -1,0 +1,4 @@
+gps
+*.o
+tests/test_nmea
+*.dSYM/
